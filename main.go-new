@@ -1,0 +1,287 @@
+package main
+
+import (
+    "fmt"
+    "net/http"
+    "os"
+    "os/exec"
+    "path/filepath"
+    "regexp"
+    "strconv"
+    "strings"
+    "sync"
+
+    "github.com/gin-gonic/gin"
+    "github.com/go-git/go-git/v5"
+)
+
+type AnalyzeRequest struct {
+    HelmURL string `json:"helm_url" binding:"required"`
+}
+
+type ImageInfo struct {
+    Image  string `json:"image"`
+    Size   string `json:"size"`
+    Layers int    `json:"layers"`
+}
+
+type AnalyzeResponse struct {
+    Images  []ImageInfo            `json:"images"`
+    Errors  map[string]interface{} `json:"errors,omitempty"`
+    Total   int                    `json:"total_found"`
+    Success int                    `json:"successfully_analyzed"`
+}
+
+// Result struct to collect concurrent results
+type imageResult struct {
+    info  ImageInfo
+    err   error
+    image string
+}
+
+var imageRe = regexp.MustCompile(`image:\s*["']?([^"'\s\n#][^"'\n]*)["']?`)
+
+const (
+    // Number of concurrent workers for image analysis
+    maxWorkers = 5
+)
+
+func main() {
+    r := gin.Default()
+    r.POST("/analyze", analyzeHandler)
+    fmt.Println("🚀 Helm Chart Analyzer running on :8000")
+    r.Run(":8000")
+}
+
+func analyzeHandler(c *gin.Context) {
+    var req AnalyzeRequest
+    if err := c.ShouldBindJSON(&req); err != nil {
+        c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+        return
+    }
+
+    infos, images, errs := analyzeHelmChart(req.HelmURL)
+    
+    // Ensure infos is never null in JSON response
+    if infos == nil {
+        infos = []ImageInfo{}
+    }
+
+    resp := AnalyzeResponse{
+        Images:  infos,
+        Total:   len(images),
+        Success: len(infos),
+    }
+    
+    if len(errs) > 0 {
+        resp.Errors = errs
+    }
+
+    c.JSON(http.StatusOK, resp)
+}
+
+func analyzeHelmChart(helmURL string) ([]ImageInfo, []string, map[string]interface{}) {
+    tmpDir, err := os.MkdirTemp("", "helm-analyze-*")
+    if err != nil {
+        return nil, nil, map[string]interface{}{"clone": fmt.Sprintf("create temp dir: %v", err)}
+    }
+    defer os.RemoveAll(tmpDir)
+
+    // Clone the repo
+    repo, err := git.PlainClone(tmpDir, false, &git.CloneOptions{
+        URL:          helmURL,
+        Depth:        1,
+        SingleBranch: true,
+    })
+    if err != nil {
+        return nil, nil, map[string]interface{}{"clone": fmt.Sprintf("git clone %s: %v", helmURL, err)}
+    }
+
+    worktree, _ := repo.Worktree()
+    rootDir := worktree.Filesystem.Root()
+    
+    // Find FIRST valid chart
+    chartPath := findFirstChart(rootDir)
+    if chartPath == "" {
+        return nil, nil, map[string]interface{}{"chart": "no Chart.yaml found"}
+    }
+
+    fmt.Printf("Using chart: %s\n", chartPath)
+
+    manifests, err := runHelmTemplate(chartPath)
+    if err != nil {
+        return nil, nil, map[string]interface{}{"helm_template": fmt.Sprintf("helm template failed: %v", err)}
+    }
+
+    images := extractImages(manifests)
+    if len(images) == 0 {
+        return make([]ImageInfo, 0), make([]string, 0), make(map[string]interface{})
+    }
+
+    // CONCURRENT IMAGE ANALYSIS
+    infos, errs := analyzeImagesConcurrently(images)
+
+    return infos, images, errs
+}
+
+// analyzeImagesConcurrently processes multiple images using worker pool pattern
+func analyzeImagesConcurrently(images []string) ([]ImageInfo, map[string]interface{}) {
+    numImages := len(images)
+    numWorkers := maxWorkers
+    
+    // Limit workers to number of images if fewer
+    if numImages < numWorkers {
+        numWorkers = numImages
+    }
+
+    // Channels for distributing work and collecting results
+    imageChan := make(chan string, numImages)
+    resultChan := make(chan imageResult, numImages)
+    
+    // WaitGroup to track worker completion
+    var wg sync.WaitGroup
+
+    // Start worker pool
+    for i := 0; i < numWorkers; i++ {
+        wg.Add(1)
+        go imageWorker(i+1, imageChan, resultChan, &wg)
+    }
+
+    // Send all images to workers
+    go func() {
+        for _, img := range images {
+            imageChan <- img
+        }
+        close(imageChan) // Signal no more jobs
+    }()
+
+    // Close result channel when all workers are done
+    go func() {
+        wg.Wait()
+        close(resultChan)
+    }()
+
+    // Collect results
+    var infos []ImageInfo
+    errs := make(map[string]interface{})
+    
+    for result := range resultChan {
+        if result.err != nil {
+            fmt.Printf("⚠️ skip %s: %v\n", result.image, result.err)
+            errs[result.image] = result.err.Error()
+        } else {
+            infos = append(infos, result.info)
+        }
+    }
+
+    return infos, errs
+}
+
+// imageWorker processes images from the job channel
+func imageWorker(id int, images <-chan string, results chan<- imageResult, wg *sync.WaitGroup) {
+    defer wg.Done()
+    
+    for image := range images {
+        fmt.Printf("🔧 Worker %d analyzing: %s\n", id, image)
+        info, err := analyzeImageCLI(image)
+        
+        results <- imageResult{
+            info:  info,
+            err:   err,
+            image: image,
+        }
+    }
+    
+    fmt.Printf("✅ Worker %d finished\n", id)
+}
+
+func findFirstChart(root string) string {
+    var chartPath string
+    filepath.WalkDir(root, func(path string, d os.DirEntry, _ error) error {
+        if d.Name() == "Chart.yaml" {
+            chartPath = filepath.Dir(path)
+            return filepath.SkipAll
+        }
+        return nil
+    })
+    return chartPath
+}
+
+func runHelmTemplate(chartPath string) (string, error) {
+    cmd := exec.Command("helm", "template", "myrelease", ".")
+    cmd.Dir = chartPath
+
+    output, err := cmd.CombinedOutput()
+    if err != nil {
+        return "", fmt.Errorf("helm failed: %s", string(output))
+    }
+    return string(output), nil
+}
+
+func extractImages(manifests string) []string {
+    matches := imageRe.FindAllStringSubmatch(manifests, -1)
+    images := make(map[string]struct{})
+    for _, match := range matches {
+        if len(match) > 1 && match[1] != "" {
+            img := strings.TrimSpace(match[1])
+            if strings.Contains(img, ":") || strings.Contains(img, "@") || strings.Contains(img, "/") {
+                images[img] = struct{}{}
+            }
+        }
+    }
+    
+    var unique []string
+    for img := range images {
+        unique = append(unique, img)
+    }
+    return unique
+}
+
+func analyzeImageCLI(image string) (ImageInfo, error) {
+    // Pull image
+    cmd := exec.Command("docker", "pull", image)
+    output, err := cmd.CombinedOutput()
+    if err != nil {
+        return ImageInfo{}, fmt.Errorf("docker pull failed: %s", string(output))
+    }
+
+    // Get size and layers
+    cmd = exec.Command("docker", "inspect", "--format={{.Size}}|{{len .RootFS.Layers}}", image)
+    output, err = cmd.Output()
+    if err != nil {
+        return ImageInfo{}, fmt.Errorf("docker inspect failed: %s", err)
+    }
+
+    parts := strings.Split(strings.TrimSpace(string(output)), "|")
+    if len(parts) != 2 {
+        return ImageInfo{}, fmt.Errorf("parse failed: expected 2 parts, got %d", len(parts))
+    }
+
+    size, err := strconv.ParseInt(parts[0], 10, 64)
+    if err != nil {
+        return ImageInfo{}, fmt.Errorf("size parse failed: %w", err)
+    }
+    
+    layers, err := strconv.Atoi(parts[1])
+    if err != nil {
+        return ImageInfo{}, fmt.Errorf("layers parse failed: %w", err)
+    }
+
+    return ImageInfo{
+        Image:  image,
+        Size:   formatSize(size),
+        Layers: layers,
+    }, nil
+}
+
+func formatSize(bytes int64) string {
+    sizes := []string{"B", "KB", "MB", "GB", "TB"}
+    size := float64(bytes)
+    for i := 0; i < len(sizes); i++ {
+        if size < 1024.0 {
+            return fmt.Sprintf("%.1f%s", size, sizes[i])
+        }
+        size /= 1024
+    }
+    return fmt.Sprintf("%.1fTB", size)
+}

@@ -1,0 +1,20 @@
+version: '3.8'
+
+services:
+  helm-analyzer:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "8000:8000"
+    environment:
+      - GIN_MODE=release
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    restart: unless-stopped
+    networks:
+      - helm-network
+
+networks:
+  helm-network:
+    driver: bridge
